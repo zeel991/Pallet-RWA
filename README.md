@@ -1,270 +1,229 @@
-<div align="center">
+# pallet-rwa - ERC-3643 compliant RWA transfer compliance with DeDi issuer trust
 
-# Polkadot SDK's Parachain Template
+## Summary
 
-<img height="70px" alt="Polkadot SDK Logo" src="https://github.com/paritytech/polkadot-sdk/raw/master/docs/images/Polkadot_Logo_Horizontal_Pink_White.png#gh-dark-mode-only"/>
-<img height="70px" alt="Polkadot SDK Logo" src="https://github.com/paritytech/polkadot-sdk/raw/master/docs/images/Polkadot_Logo_Horizontal_Pink_Black.png#gh-light-mode-only"/>
+This proposes a new pallet - `pallet-rwa` - that enforces ERC-3643 compliant transfer restrictions for Real World Asset (RWA) tokens on CORD, using DeDi as the issuer trust registry.
 
-> This is a template for creating a [parachain](https://wiki.polkadot.network/docs/learn-parachains) based on Polkadot SDK.
->
-> This template is automatically updated after releases in the main [Polkadot SDK monorepo](https://github.com/paritytech/polkadot-sdk).
+The core idea: before any RWA token transfer executes, both the sender and receiver must hold valid, non-revoked KYC credentials issued by a currently trusted issuer. If the issuer is later suspended in DeDi, every credential they issued is immediately blocked - no need to revoke each one individually.
 
-</div>
+Draft implementation: https://github.com/zeel991/pallet-rwa
 
-## Table of Contents
+---
 
-- [Intro](#intro)
+## Motivation
 
-- [Template Structure](#template-structure)
+CORD already has all the primitives needed for ERC-3643 compliance (`pallet-chain-space`, `pallet-statement`, `pallet-asset`). What is missing is the compliance gate - a mechanism that checks transfer eligibility before a transfer executes.
 
-- [Getting Started](#getting-started)
+The reference EVM implementation ([amarts/erc3643-rwa-tokens](https://github.com/amarts/erc3643-rwa-tokens)) on Polygon shows how this works in Solidity. A close reading of those contracts reveals several gaps that this proposal addresses:
 
-- [Starting a Development Chain](#starting-a-development-chain)
+| Feature | Polygon (ERC-3643) | CORD (this proposal) |
+|---|---|---|
+| Per-user identity contract | Required (ONCHAINID) | Not needed |
+| Issuer trust model | Single admin key or AGENT_ROLE | `TrustedIssuers` + DeDi namespace |
+| `isVerified()` | Boolean flag only | Hash + issuer + expiry + revocation |
+| Issuer revocation cascades | No - per-claim only | Yes - suspend issuer blocks all |
+| `canTransfer()` | Always returns `true` (stub) | Full 10-step enforcement |
+| Freeze per holder | Yes | Yes - address freeze + partial freeze |
+| Emergency pause | Yes - whole token | Yes - per asset |
+| Forced transfer | Yes - admin bypass | Yes - AdminOrigin bypass |
+| Country / jurisdiction rules | Stored, not enforced | Enforced in `can_transfer()` |
+| Gas per KYC registration | Yes | No (CORD is tokenless) |
+| Off-chain issuer registry | None | DeDi |
 
-  - [Omni Node](#omni-node-prerequisites)
-  - [Zombienet setup with Omni Node](#zombienet-setup-with-omni-node)
-  - [Parachain Template Node](#parachain-template-node)
-  - [Connect with the Polkadot-JS Apps Front-End](#connect-with-the-polkadot-js-apps-front-end)
-  - [Takeaways](#takeaways)
+---
 
-- [Runtime development](#runtime-development)
-- [Contributing](#contributing)
-- [Getting Help](#getting-help)
+## Architecture
 
-## Intro
-
-- ⏫ This template provides a starting point to build a [parachain](https://wiki.polkadot.network/docs/learn-parachains).
-
-- ☁️ It is based on the
-  [Cumulus](https://paritytech.github.io/polkadot-sdk/master/polkadot_sdk_docs/polkadot_sdk/cumulus/index.html) framework.
-
-- 🔧 Its runtime is configured with a single custom pallet as a starting point, and a handful of ready-made pallets
-  such as a [Balances pallet](https://paritytech.github.io/polkadot-sdk/master/pallet_balances/index.html).
-
-- 👉 Learn more about parachains [here](https://wiki.polkadot.network/docs/learn-parachains)
-
-## Template Structure
-
-A Polkadot SDK based project such as this one consists of:
-
-- 🧮 the [Runtime](./runtime/README.md) - the core logic of the parachain.
-- 🎨 the [Pallets](./pallets/README.md) - from which the runtime is constructed.
-- 💿 a [Node](./node/README.md) - the binary application, not part of the project default-members list and not compiled unless
-  building the project with `--workspace` flag, which builds all workspace members, and is an alternative to
-  [Omni Node](https://paritytech.github.io/polkadot-sdk/master/polkadot_sdk_docs/reference_docs/omni_node/index.html).
-
-## Getting Started
-
-- 🦀 The template is using the Rust language.
-
-- 👉 Check the
-  [Rust installation instructions](https://www.rust-lang.org/tools/install) for your system.
-
-- 🛠️ Depending on your operating system and Rust version, there might be additional
-  packages required to compile this template - please take note of the Rust compiler output.
-
-Fetch parachain template code:
-
-```sh
-git clone https://github.com/paritytech/polkadot-sdk-parachain-template.git parachain-template
-
-cd parachain-template
+```
+KYC Issuers (UIDAI, DigiLocker, licensed banks)
+  └── Publish signing keys + status to DeDi
+        │
+        │  DeDi Watch notification (event-driven, not polling)
+        ▼
+Relayer service (off-chain)
+  └── Subscribes to DeDi Watch on each issuer's record
+  └── On status change: submits update_issuer_status() to CORD
+        │
+        ▼
+CORD (on-chain enforcement)
+  ├── TrustedIssuers      AccountId → Active | Suspended
+  ├── HolderCredential    AccountId → hash + issuer + country + expiry
+  ├── HolderCountry       AccountId → ISO country code (u16)
+  ├── FrozenHolders       AccountId → bool
+  ├── PartialFreeze       AccountId → u128
+  ├── AssetPaused         AssetId → bool
+  └── JurisdictionRules   AssetId → [allowed country codes]
+        │
+        └── pallet-rwa::can_transfer(asset_id, from, to)
+              1.  Asset not paused?
+              2.  Sender not address-frozen?
+              3.  Receiver not address-frozen?
+              4.  Sender has a credential?
+              5.  Receiver has a credential?
+              6.  Sender credential not revoked or expired?
+              7.  Receiver credential not revoked or expired?
+              8.  Sender's issuer still Active in DeDi?
+              9.  Receiver's issuer still Active in DeDi?
+              10. Receiver's country allowed for this asset?
+                    │
+                    ▼
+              pallet-asset::transfer() executes
 ```
 
-## Starting a Development Chain
+---
 
-The parachain template relies on a hardcoded parachain id which is defined in the runtime code
-and referenced throughout the contents of this file as `{{PARACHAIN_ID}}`. Please replace
-any command or file referencing this placeholder with the value of the `PARACHAIN_ID` constant:
+## Design decisions and what was discarded
 
-```rust,ignore
-pub const PARACHAIN_ID: u32 = 1000;
-```
+### Decision 1: Standalone pallet vs modifying pallet-asset
 
-### Omni Node Prerequisites
+**Considered:** Adding compliance logic directly inside `pallet-asset::transfer()`.
 
-[Omni Node](https://paritytech.github.io/polkadot-sdk/master/polkadot_sdk_docs/reference_docs/omni_node/index.html) can
-be used to run the parachain template's runtime. `polkadot-omni-node` binary crate usage is described at a high-level
-[on crates.io](https://crates.io/crates/polkadot-omni-node).
+**Discarded because:** `pallet-asset` is already in use. Modifying it risks breaking existing integrations. The cleaner approach is an `RwaTransferHook` trait that `pallet-asset` calls optionally - runtimes without compliance wire `type RwaTransferHook = ()` (no-op) and get zero behaviour change.
 
-#### Install `polkadot-omni-node`
+**Decision:** Standalone `pallet-rwa` with a hook trait. Additive, backward compatible.
 
-```sh
-cargo install polkadot-omni-node
-```
+---
 
-> For more advanced options, please see the installation section at [`crates.io/omni-node`](https://crates.io/crates/polkadot-omni-node).
+### Decision 2: OCW polling vs DeDi Watch
 
-#### Build `parachain-template-runtime`
+**Considered:** An off-chain worker (OCW) that polls DeDi every N blocks and submits unsigned transactions to update `TrustedIssuers` on-chain.
 
-```sh
-cargo build --profile production
-```
+**Discarded because:**
 
-#### Install `staging-chain-spec-builder`
+- **Not scalable** - polling every issuer every N blocks grows linearly with issuer count. At 100 issuers polling every 10 blocks, that is 10 DeDi API calls per block regardless of whether anything changed.
+- **Unnecessary lag** - a status change in DeDi takes up to N blocks to propagate on-chain even when the chain is idle.
+- **Pallet complexity** - the OCW approach required `LastOcwRun`, `OcwInterval`, `DediEndpoint`, `IssuerDediKey`, `SendTransactionTypes`, `validate_unsigned`, and replay protection. Significant surface area for a mechanism that a simple relayer replaces cleanly.
 
-```sh
-cargo install staging-chain-spec-builder
-```
+**Decision:** DeDi's **Watch feature** is the right primitive. Subscribe to a specific issuer record - DeDi fires a notification only when that record actually changes. The relayer submits the extrinsic to CORD. Event-driven, no polling, scales to any number of issuers.
 
-> For more advanced options, please see the installation section at [`crates.io/staging-chain-spec-builder`](https://crates.io/crates/staging-chain-spec-builder).
 
-#### Use `chain-spec-builder` to generate the `chain_spec.json` file
+---
 
-```sh
-chain-spec-builder create --relay-chain "rococo-local" --runtime \
-    target/release/wbuild/parachain-template-runtime/parachain_template_runtime.wasm named-preset development
-```
+### Decision 3: DeDi as KYC holder registry vs issuer registry
 
-**Note**: the `relay-chain` flag is required by Omni Node. The `relay-chain` value is set in accordance
-with the relay chain ID where this instantiation of parachain-template will connect to.
+**Considered:** Using DeDi to store per-holder KYC status - publishing whether a given wallet has been KYC'd.
 
-#### Run Omni Node
+**Discarded because:** DeDi is explicitly designed for **public** registries. Per-holder KYC status is sensitive personal data. Publishing it likely violates India's DPDP Act and is contrary to DeDi's stated purpose.
 
-Start Omni Node with the generated chain spec. We'll start it in development mode (without a relay chain config), producing
-and finalizing blocks based on manual seal, configured below to seal a block with each second.
+**Decision:** DeDi stores **issuer trust data** - signing keys, active status, trusted namespaces. Per-holder credentials are stored on CORD with only a hash on-chain and actual data off-chain.
 
-```bash
-polkadot-omni-node --chain <path/to/chain_spec.json> --dev --dev-block-time 1000
-```
+---
 
-However, such a setup is not close to what would run in production, and for that we need to setup a local
-relay chain network that will help with the block finalization. In this guide we'll setup a local relay chain
-as well. We'll not do it manually, by starting one node at a time, but we'll use [zombienet](https://paritytech.github.io/zombienet/intro.html).
 
-Follow through the next section for more details on how to do it.
 
-### Zombienet setup with Omni Node
+## Pallet interface
 
-Assuming we continue from the last step of the previous section, we have a chain spec and we need to setup a relay chain.
-We can install `zombienet` as described [here](https://paritytech.github.io/zombienet/install.html#installation), and
-`zombienet-omni-node.toml` contains the network specification we want to start.
+### Storage
 
-#### Relay chain prerequisites
+| Storage | Key | Value | Description |
+|---|---|---|---|
+| `TrustedIssuers` | `AccountId` | `IssuerStatus` | Active or Suspended - updated by DeDi relayer |
+| `HolderCredential` | `AccountId` | `CredentialOf` | KYC credential per holder |
+| `HolderCountry` | `AccountId` | `u16` | ISO 3166-1 country code (India = 356) |
+| `FrozenHolders` | `AccountId` | `bool` | Full address freeze |
+| `PartialFreeze` | `AccountId` | `u128` | Advisory frozen token amount |
+| `AssetPaused` | `AssetId` | `bool` | Emergency pause per asset |
+| `JurisdictionRules` | `AssetId` | `[u16]` | Allowed country codes (empty = all) |
 
-Download the `polkadot` (and the accompanying `polkadot-prepare-worker` and `polkadot-execute-worker`) binaries from
-[Polkadot SDK releases](https://github.com/paritytech/polkadot-sdk/releases). Then expose them on `PATH` like so:
+### Extrinsics
 
-```sh
-export PATH="$PATH:<path/to/binaries>"
-```
+**Issuer management (AdminOrigin)**
 
-#### Update `zombienet-omni-node.toml` with a valid chain spec path
+| Extrinsic | Description |
+|---|---|
+| `add_trusted_issuer(issuer)` | Bootstrap: register a new trusted issuer |
+| `remove_trusted_issuer(issuer)` | Remove issuer - immediately blocks all their credentials |
+| `update_issuer_status(issuer, status)` | Primary DeDi integration point - called by relayer on Watch event |
 
-To simplify the process of using the parachain-template with zombienet and Omni Node, we've added a pre-configured
-development chain spec (dev_chain_spec.json) to the parachain template. The zombienet-omni-node.toml file of this
-template points to it, but you can update it to an updated chain spec generated on your machine. To generate a
-chain spec refer to [staging-chain-spec-builder](https://crates.io/crates/staging-chain-spec-builder)
+**Credential management (trusted issuer)**
 
-Then make the changes in the network specification like so:
+| Extrinsic | Description |
+|---|---|
+| `register_credential(holder, hash, country, expiry)` | Register KYC credential with country code |
+| `revoke_credential(holder)` | Revoke a holder's credential |
 
-```toml
-# ...
-[[parachains]]
-id = "<PARACHAIN_ID>"
-chain_spec_path = "<TO BE UPDATED WITH A VALID PATH>"
-# ...
-```
+**Freeze management (AdminOrigin)**
 
-#### Start the network
+| Extrinsic | Description |
+|---|---|
+| `set_address_frozen(holder, frozen)` | Freeze or unfreeze an address entirely |
+| `freeze_partial(holder, amount)` | Lock a specific token amount for a holder |
+| `unfreeze_partial(holder, amount)` | Release a frozen token amount |
 
-```sh
-zombienet --provider native spawn zombienet-omni-node.toml
-```
+**Asset controls (AdminOrigin)**
 
-### Parachain Template Node
+| Extrinsic | Description |
+|---|---|
+| `pause_asset(asset_id)` | Emergency pause - blocks all transfers of that asset |
+| `unpause_asset(asset_id)` | Restore normal transfers |
+| `force_transfer(asset_id, from, to)` | Admin-mandated transfer - bypasses sender checks, still verifies receiver |
 
-As mentioned in the `Template Structure` section, the `node` crate is optionally compiled and it is an alternative
-to `Omni Node`. Similarly, it requires setting up a relay chain, and we'll use `zombienet` once more.
+**Jurisdiction (AdminOrigin)**
 
-#### Install the `parachain-template-node`
+| Extrinsic | Description |
+|---|---|
+| `set_jurisdiction_rules(asset_id, [country_codes])` | Restrict asset to specific countries. `[356]` = India only (FEMA) |
 
-```sh
-cargo install --path node --locked
-```
+### Key behaviours
 
-#### Setup and start the network
+**Issuer suspension cascades**
 
-For setup, please consider the instructions for `zombienet` installation [here](https://paritytech.github.io/zombienet/install.html#installation)
-and [relay chain prerequisites](#relay-chain-prerequisites).
+When `update_issuer_status(issuer, Suspended)` is called, `can_transfer()` immediately returns an error for every holder whose credential was issued by that issuer - without iterating or revoking credentials individually.
 
-We're left just with starting the network:
+**Jurisdiction enforcement for land**
 
-```sh
-zombienet --provider native spawn zombienet.toml
-```
+Agricultural land under FEMA can only be held by Indian residents. Call `set_jurisdiction_rules(land_asset_id, [356])` once - all subsequent transfers to non-Indian holders are blocked at step 10 of `can_transfer()`.
 
-### Connect with the Polkadot-JS Apps Front-End
+**Forced transfer**
 
-- 🌐 You can interact with your local node using the
-  hosted version of the Polkadot/Substrate Portal:
-  [relay chain](https://polkadot.js.org/apps/#/explorer?rpc=ws://localhost:9944)
-  and [parachain](https://polkadot.js.org/apps/#/explorer?rpc=ws://localhost:9988).
+For court-ordered transfers, insolvency, or legal recovery. Bypasses sender-side freeze and credential checks. Receiver KYC and jurisdiction rules still apply - you cannot force-transfer to an unverified or jurisdictionally ineligible receiver.
 
-- 🪐 A hosted version is also
-  available on [IPFS](https://dotapps.io/).
+**Partial freeze is advisory**
 
-- 🧑‍🔧 You can also find the source code and instructions for hosting your own instance in the
-  [`polkadot-js/apps`](https://github.com/polkadot-js/apps) repository.
+`PartialFreeze` stores the frozen amount but does not block transfers on its own. `pallet-asset` reads it via `pallet_rwa::Pallet::<T>::frozen_amount(holder)` and enforces `balance - frozen >= transfer_amount` before executing.
 
-### Takeaways
+---
 
-Development parachains:
+## ERC-3643 mapping
 
-- 🔗 Connect to relay chains, and we showcased how to connect to a local one.
-- 🧹 Do not persist the state.
-- 💰 Are preconfigured with a genesis state that includes several prefunded development accounts.
-- 🧑‍⚖️ Development accounts are used as validators, collators, and `sudo` accounts.
+| ERC-3643 Concept | CORD / pallet-rwa |
+|---|---|
+| `TrustedIssuersRegistry` | `TrustedIssuers` storage + DeDi namespace |
+| `IdentityRegistry` | `HolderCredential` + `HolderCountry` |
+| `Claim / ClaimTopic` | `CredentialOf` - hash + issuer + expiry |
+| `Compliance.canTransfer()` | `can_transfer()` - 10-step on-chain check |
+| Trusted issuer revocation | `update_issuer_status(Suspended)` via relayer |
+| Claim revocation | `revoke_credential()` by issuer |
+| `setAddressFrozen` | `set_address_frozen()` |
+| `freezePartialTokens` | `freeze_partial()` |
+| `pause()` / `unpause()` | `pause_asset()` / `unpause_asset()` |
+| `forcedTransfer()` | `force_transfer()` |
+| `investorCountry` | `HolderCountry` storage |
 
-## Runtime development
+---
 
-We recommend using [`chopsticks`](https://github.com/AcalaNetwork/chopsticks) when the focus is more on the runtime
-development and `OmniNode` is enough as is.
+## Few questions
 
-### Install chopsticks
+**Q1 - DeDi Watch payload format**
+The Watch feature documentation confirms event-driven notifications but does not detail the webhook payload schema. Does the notification include the new record status directly, or does the relayer need a follow-up GET to fetch current state?
 
-To use `chopsticks`, please install the latest version according to the installation [guide](https://github.com/AcalaNetwork/chopsticks?tab=readme-ov-file#install).
+**Q2 - Relayer identity and governance**
+`update_issuer_status()` requires `AdminOrigin`. In production the relayer needs a CORD account with this permission. What is the right governance model - a dedicated relayer account, a multisig, or a separate `EnsureRelayer` origin type?
 
-### Build a raw chain spec
 
-Build the `parachain-template-runtime` as mentioned before in this guide and use `chain-spec-builder`
-again but this time by passing `--raw-storage` flag:
+**Q3 - pallet-asset hook**
+The compliance check needs to be called inside `pallet-asset::transfer()`. The proposed approach adds `type RwaTransferHook` to `pallet-asset`'s Config trait with `()` as the default. Is there an existing hook mechanism in `pallet-asset` we should use instead?
 
-```sh
-chain-spec-builder create --raw-storage --relay-chain "rococo-local" --runtime \
-    target/release/wbuild/parachain-template-runtime/parachain_template_runtime.wasm named-preset development
-```
 
-### Start `chopsticks` with the chain spec
+**Q4 - Sender-side KYC for minting**
+`mint()` in the Polygon implementation checks `isVerified(to)` before minting. Should `pallet-rwa` expose a `is_verified_receiver()` helper for `pallet-asset` to call on mint, or should minting bypass compliance entirely?
 
-```sh
-npx @acala-network/chopsticks@latest --chain-spec <path/to/chain_spec.json>
-```
+---
 
-### Alternatives
+## References
 
-`OmniNode` can be still used for runtime development if using the `--dev` flag, while `parachain-template-node` doesn't
-support it at this moment. It can still be used to test a runtime in a full setup where it is started alongside a
-relay chain network (see [Parachain Template node](#parachain-template-node) setup).
-
-## Contributing
-
-- 🔄 This template is automatically updated after releases in the main [Polkadot SDK monorepo](https://github.com/paritytech/polkadot-sdk).
-
-- ➡️ Any pull requests should be directed to this [source](https://github.com/paritytech/polkadot-sdk/tree/master/templates/parachain).
-
-- 😇 Please refer to the monorepo's
-  [contribution guidelines](https://github.com/paritytech/polkadot-sdk/blob/master/docs/contributor/CONTRIBUTING.md) and
-  [Code of Conduct](https://github.com/paritytech/polkadot-sdk/blob/master/docs/contributor/CODE_OF_CONDUCT.md).
-
-## Getting Help
-
-- 🧑‍🏫 To learn about Polkadot in general, [docs.Polkadot.com](https://docs.polkadot.com/) website is a good starting point.
-
-- 🧑‍🔧 For technical introduction, [here](https://github.com/paritytech/polkadot-sdk#-documentation) are
-  the Polkadot SDK documentation resources.
-
-- 👥 Additionally, there are [GitHub issues](https://github.com/paritytech/polkadot-sdk/issues) and
-  [Substrate StackExchange](https://substrate.stackexchange.com/).
-- 👥You can also reach out on the [Official Polkadot discord server](https://polkadot-discord.w3f.tools/)
-- 🧑Reach out on [Telegram](https://t.me/substratedevs) for more questions and discussions
+- [ERC-3643 Specification](https://eips.ethereum.org/EIPS/eip-3643)
+- [Reference EVM Implementation](https://github.com/amarts/erc3643-rwa-tokens)
+- [DeDi Watch Feature](https://dedi-global.gitbook.io/docs/dedi.global-developers/guides/watch-feature)
+- [DeDi in Verifiable Credential Workflows](https://dedi-global.gitbook.io/docs/resources/dedi-in-verifiable-credential-workflows)
+- [DeDi API Reference](https://dedi-global.gitbook.io/docs/dedi.global-developers/standard-apis)
